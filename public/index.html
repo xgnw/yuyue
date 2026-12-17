@@ -383,7 +383,7 @@ body.dark #dl-barwrap{background:#2A2F40}
 .sync-card .sync-cta{display:flex;gap:8px;margin-top:12px}
 .sync-card .sync-tip{font-size:11px;color:var(--muted);line-height:1.65;margin-top:10px}
 .sync-card .sync-off{display:flex;gap:8px;margin-top:12px}
-.sync-card .sync-off .field{flex:1;height:38px;margin:0;font-size:12.5px}
+.sync-card .sync-off .field{flex:1;min-width:0;height:38px;margin:0;font-size:12.5px}
 .setting-row.desk-only{display:none}
 .setting-row.desk-only .lab{width:auto;min-width:72px}
 .setting-row.desk-only .theme-row{margin-top:0}
@@ -2192,7 +2192,7 @@ let syncBusy = false, syncTimer = null;
 function scheduleSyncPush(){
   if(!syncReady() || syncBusy) return;
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => { autoSyncPush(); }, 6000);
+  syncTimer = setTimeout(() => { autoSyncPush(); }, 15000);   // KV 免费版每天 1000 次写，别翻一页就写一次
 }
 async function autoSyncPush(){
   if(syncBusy || !syncReady()) return;
