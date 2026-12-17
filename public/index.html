@@ -2130,6 +2130,7 @@ function syncStateData(){
       id:b.id, title:b.title, author:b.author||'', chapters:(b.chapters||[]).length,
       updatedAt:b.updatedAt || b.addedAt || 0
     })),
+    removed:(S.sync && S.sync.removed || []).slice(-200),
     device:(navigator.platform || '') + ' · ' + new Date().getFullYear()
   };
 }
@@ -2138,6 +2139,53 @@ function bookSig(b){
   const chs = b.chapters || [];
   return chs.length + ':' + chs.reduce((n,c) => n + (c.chars || (c.content||'').length), 0) + ':' + ((chs[0] && chs[0].title) || '');
 }
+/* ---------- 删除一本书：本地 + 云端，并留“墓碑”让别的设备也跟着删 ---------- */
+function tombstones(){
+  S.sync = S.sync || {};
+  S.sync.removed = S.sync.removed || [];
+  return S.sync.removed;
+}
+function addTombstone(id, ts){
+  const list = tombstones().filter(x => x.id !== id);
+  list.push({ id, ts: Number(ts) || Date.now() });
+  S.sync.removed = list.sort((a,b) => Number(a.ts||0) - Number(b.ts||0)).slice(-200);
+}
+function clearTombstone(id){
+  if(S.sync && S.sync.removed) S.sync.removed = S.sync.removed.filter(x => x.id !== id);
+}
+function hasTombstone(id, ts){
+  const t = tombstones().find(x => x.id === id);
+  return !!(t && Number(t.ts || 0) >= Number(ts || 0));
+}
+function dropLocalBook(id){
+  S.localBooks = (S.localBooks || []).filter(x => x.id !== id);
+  S.shelf = (S.shelf || []).filter(x => x.id !== id);
+  if(S.progress) delete S.progress[id];
+  S.history = (S.history || []).filter(x => x.id !== id);
+  if(S.reader && S.reader.bookId === id) S.reader = null;
+  return ADB.clear(id).catch(() => {});
+}
+async function deleteBookEverywhere(ids){
+  const arr = [].concat(ids).filter(Boolean);
+  if(!arr.length) return 0;
+  for(const id of arr){
+    addTombstone(id, Date.now() + 2000);   // 略大于本机 updatedAt，落地到别的设备时压得住
+    await dropLocalBook(id);
+  }
+  save(); render();
+  if(syncReady()){
+    try{
+      await pushSyncState(true);
+      for(const id of arr) await syncApi('/book?id=' + encodeURIComponent(id), { method:'DELETE' }).catch(() => {});
+      const fresh = await syncApi('/meta').catch(() => null);
+      if(fresh) rememberUsage(fresh.books || {});
+      S.sync.lastAt = Date.now(); S.sync.lastErr = '';
+      persistQuiet();
+    }catch(e){ S.sync.lastErr = e.message || String(e); persistQuiet(); }
+  }
+  return arr.length;
+}
+/* 同步引擎 */
 let syncStateHash = '';
 async function pushSyncState(force){
   const data = syncStateData();
@@ -2216,6 +2264,15 @@ async function pullSync(){
     }
     S.history = [...hmap.values()].sort((a,b) => Number(b.ts||0) - Number(a.ts||0)).slice(0,60);
     S.rmMeta = Object.assign({}, d.rmMeta || {}, S.rmMeta || {});
+    // 别的设备删掉的书，这边也要删
+    for(const t of (d.removed || [])){
+      if(!t || !t.id) continue;
+      const mine = (S.localBooks || []).find(x => x.id === t.id);
+      if(mine && Number(t.ts || 0) > Number(mine.updatedAt || mine.addedAt || 0)){
+        await dropLocalBook(t.id);
+      }
+      addTombstone(t.id, t.ts);
+    }
   }
   persistQuiet();
   return { added, books:remoteBooks };
@@ -2243,6 +2300,7 @@ function scheduleSyncPush(){
 }
 async function pushDirtyBooks(){
   for(const b of (S.localBooks || [])){
+    if(hasTombstone(b.id, b.updatedAt || b.addedAt || 0)) continue;   // 已删除的书不要复活
     const sig = bookSig(b);
     if(!b.syncedAt || b.syncSig !== sig) await pushLocalBook(b);
   }
@@ -3685,6 +3743,10 @@ routes.book = () => {
     </div>
   </div>
   <div class="detail-actions">
+    ${(S.localBooks||[]).some(x => x.id === b.id) ? `
+    <button class="btn ghost" style="flex:none;width:52px;padding:0" data-act="del-local-book" data-id="${b.id}" title="删除这本书（本地+云端）">
+      ${ic('trash','ico sm')}
+    </button>` : ''}
     <button class="btn ${added?'line':'ghost'}" style="flex:1" data-act="toggle-shelf" data-id="${b.id}">
       ${added?ic('check','ico sm')+' 已在书架':ic('plus','ico sm')+' 加入书架'}
     </button>
@@ -4260,6 +4322,7 @@ async function importTxtFile(f){
   if(!chapters.length){ toast('这个文件里没有读到正文'); return null; }
   const title = f.name.replace(/\.txt$/i,'').slice(0,24) || '本地书籍';
   const id = localBookId(title, chapters);
+  clearTombstone(id);   // 重新导入同一本书：撤销删除标记，允许再次上传
   const b = {
     id, title, author:'本地导入', cat:'本地', tags:['TXT','本地'],
     cover:['#3E4A6E','#7C8FC4'], hot:0,
@@ -4830,12 +4893,30 @@ const ACTIONS = {
     save(); render();
   },
   'shelf-del-selected'(){
-    const n = (S.shelfPick||[]).length;
+    const pick = S.shelfPick || [];
+    const n = pick.length;
     if(!n){ toast('先选要移出的书'); return; }
-    modal(`<h4>移出书架</h4>
-      <p>将把 ${n} 本书移出书架。<br>阅读进度和浏览历史仍保留，随时可以再加回来。</p>
+    const locals = pick.filter(id => (S.localBooks||[]).some(b => b.id === id));
+    modal(`<h4>${locals.length ? '移出，还是彻底删除？' : '移出书架'}</h4>
+      <p>「移出」只是从书架拿走，阅读进度和浏览历史仍保留，随时可以再加回来。</p>
+      ${locals.length ? `<p style="color:#C0392B">选中的书里有 ${locals.length} 本是导入的 TXT。「删除」会连本地正文、阅读进度和云端备份一起清掉，其他设备同步后也会消失。</p>` : ''}
       <div class="acts"><button class="btn line" data-act="close-modal">取消</button>
-      <button class="btn primary" data-act="shelf-del-selected-ok">移出 ${n} 本</button></div>`);
+      ${locals.length ? `<button class="btn line" data-act="shelf-del-selected-ok" style="white-space:nowrap;padding:0 6px">仅移出</button>
+      <button class="btn primary" style="background:#C0392B;white-space:nowrap;padding:0 6px" data-act="shelf-purge-selected">彻底删除</button>`
+      : `<button class="btn primary" data-act="shelf-del-selected-ok">移出 ${n} 本</button>`}</div>`);
+  },
+  'shelf-purge-selected'(){
+    const pick = S.shelfPick || [];
+    const locals = pick.filter(id => (S.localBooks||[]).some(b => b.id === id));
+    const others = pick.filter(id => !locals.includes(id));
+    S.shelf = S.shelf.filter(x => !others.includes(x.id));   // 书城书只移出书架
+    S.shelfPick = [];
+    if(!S.shelf.length) S.shelfManage = false;
+    closeModal(); save(); render();
+    deleteBookEverywhere(locals).then(() => {
+      render();
+      toast(`已删除 ${locals.length} 本：本地和云端都清掉了`);
+    }).catch(e => toast('删除失败：' + (e.message || e)));
   },
   'shelf-del-selected-ok'(){
     const pick = S.shelfPick || [];
@@ -4848,6 +4929,23 @@ const ACTIONS = {
     S.shelf = S.shelf.filter(x=>x.id!==el.dataset.id);
     if(!S.shelf.length) S.shelfManage = false;
     save(); render(); toast('已移出书架');
+  },
+  'del-local-book'(el){
+    const id = el.dataset.id;
+    const b = (S.localBooks || []).find(x => x.id === id);
+    modal(`<h4>删除《${esc(b ? b.title : '这本书')}》？</h4>
+      <p style="color:#C0392B">本地正文、阅读进度、云端备份都会被清掉，其他设备下次同步后也会消失。以后想重读，需要重新导入 TXT。</p>
+      <div class="acts"><button class="btn line" data-act="close-modal">取消</button>
+      <button class="btn primary" style="background:#C0392B" data-act="del-local-book-ok" data-id="${id}">删除</button></div>`);
+  },
+  'del-local-book-ok'(el){
+    const id = el.dataset.id;
+    closeModal();
+    deleteBookEverywhere([id]).then(() => {
+      if(S.view === 'book') S.view = 'shelf';
+      render();
+      toast('已删除：本地和云端都清掉了');
+    }).catch(e => toast('删除失败：' + (e.message || e)));
   },
   'del-search'(el){
     const q = el.dataset.q;
