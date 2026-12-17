@@ -65,7 +65,7 @@ async function handleSync(req, url, env) {
   if (!kv) return jsonOut({ error: 'sync-not-configured', message: 'Worker 还没绑定 KV：请创建 YUYUE_SYNC 命名空间并重新部署' }, 503);
 
   const code = String(req.headers.get('x-sync-code') || '').trim();
-  if (!/^[A-Za-z0-9_-]{8,64}$/.test(code)) return jsonOut({ error: 'bad-code', message: '同步码格式不对' }, 400);
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(code)) return jsonOut({ error: 'bad-code', message: '同步码 4-64 位，只能用字母、数字、下划线、短横线' }, 400);
 
   const key = s => `u:${code}:${s}`;
   const sub = url.pathname.replace(/^\/api\/sync\/?/, '');

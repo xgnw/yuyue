@@ -92,7 +92,7 @@ async function sync(req, res, url) {
     return send(res, 204, '', { 'access-control-allow-methods': 'GET,PUT,DELETE,OPTIONS', 'access-control-allow-headers': 'x-sync-code,content-type' });
   }
   const code = String(req.headers['x-sync-code'] || '').trim();
-  if (!/^[A-Za-z0-9_-]{8,64}$/.test(code)) return j({ error: 'bad-code', message: '同步码格式不对' }, 400);
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(code)) return j({ error: 'bad-code', message: '同步码 4-64 位，只能用字母、数字、下划线、短横线' }, 400);
   const sub = url.pathname.replace(/^\/api\/sync\/?/, '');
   const db = syncStore();
   const k = s => `u:${code}:${s}`;

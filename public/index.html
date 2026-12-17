@@ -378,7 +378,8 @@ body.dark #dl-barwrap{background:#2A2F40}
 .sync-card .sync-body{margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
 .sync-card .sync-code{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}
 .sync-card .sync-code .k{color:var(--sub)}
-.sync-card .sync-code code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;letter-spacing:.5px;background:#F3F5FB;border-radius:8px;padding:5px 9px;color:#1F2740}
+.sync-card .sync-code code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;letter-spacing:.5px;background:#F3F5FB;border-radius:8px;padding:5px 9px;color:#1F2740;word-break:break-all}
+.sync-card .sync-warn{margin-top:8px;font-size:11px;line-height:1.6;color:#9A6B00;background:#FFF7E3;border-radius:8px;padding:6px 8px}
 .sync-card .mini{font-size:11px;color:var(--brand);background:none;border:1px solid var(--brand);border-radius:8px;padding:4px 9px;cursor:pointer}
 .sync-card .sync-cta{display:flex;gap:8px;margin-top:12px}
 .sync-card .sync-tip{font-size:11px;color:var(--muted);line-height:1.65;margin-top:10px}
@@ -904,7 +905,7 @@ function defaultState(){
     articles:[],                   // 粘贴链接净化后的网页文章（只留最近 8 篇，正文在本机）
     sourceOn:{},                   // {sourceId:bool} 书源开关（服务端也有，这里做即时反馈）
     rmMeta:{},                     // 远程书的轻量元信息（刷新后据此重新拉目录）
-    sync:{ on:false, code:'', lastAt:0, lastErr:'' },  // 云同步（Cloudflare KV）
+    sync:{ on:false, code:'', lastAt:0, lastErr:'', edit:false },  // 云同步（Cloudflare KV）
   };
 }
 let S = (() => {
@@ -2079,11 +2080,16 @@ async function migrateLocalBooks(){
 const SYNC_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 /* 云同步要有后端：单文件版是 file:// 打开，没有 /api/sync，直接不显示入口 */
 const SYNC_OK = /^https?:$/.test(location.protocol);
+const SYNC_CODE_RE = /^[A-Za-z0-9_-]{4,64}$/;   // 允许自己起短码
+function syncCodeLen(code){ return String(code || '').replace(/-/g,'').length; }
+function syncCodeWeak(code){ return syncCodeLen(code) < 8; }
+/* 默认码：yy + 4 位数字 + 2 位字母，8 位好念也好记 */
 function newSyncCode(){
   const r = new Uint8Array(12);
   (window.crypto || window.msCrypto).getRandomValues(r);
-  const s = [...r].map(x => SYNC_ALPHABET[x % SYNC_ALPHABET.length]).join('');
-  return s.slice(0,4) + '-' + s.slice(4,8) + '-' + s.slice(8,12);
+  const num = String((r[0] * 256 + r[1]) % 10000).padStart(4,'0');
+  const tail = [r[2], r[3]].map(x => SYNC_ALPHABET[x % SYNC_ALPHABET.length]).join('');
+  return 'yy' + num + tail.toLowerCase();
 }
 function syncReady(){ return !!(S.sync && S.sync.on && S.sync.code); }
 function syncStatusText(){
@@ -3935,22 +3941,34 @@ routes.settings = () => `
       </div>
       ${S.sync && S.sync.on ? `
       <div class="sync-body">
+        ${S.sync.edit ? `
+        <div class="sync-off">
+          <input class="field" id="sync-code-edit" value="${esc(S.sync.code)}" maxlength="64" autocomplete="off" spellcheck="false" placeholder="自定同步码">
+          <button class="btn primary" style="height:38px;flex:none;padding:0 16px" data-act="sync-code-save">保存</button>
+          <button class="btn line" style="height:38px;flex:none;padding:0 12px" data-act="sync-code-cancel">取消</button>
+        </div>
+        <div class="sync-tip">4 位以上，字母、数字、下划线、短横线都行，例如 yuyue2026、maomao、laowang8。换码后本机的书会重新传一份到新码名下，旧码里的数据不会自动删除。</div>
+        ` : `
         <div class="sync-code">
           <span class="k">同步码</span>
           <code>${esc(S.sync.code)}</code>
           <button class="mini" data-act="copy-sync-code">复制</button>
+          <button class="mini" data-act="sync-code-edit">改</button>
           <button class="mini" data-act="reset-sync-code">换新</button>
         </div>
+        ${syncCodeWeak(S.sync.code) ? `<div class="sync-warn">这个码比较短，好记但也容易被别人试出来；介意就点「改」换个长一点的</div>` : ''}
         <div class="sync-cta">
           <button class="btn primary" style="height:38px;flex:1" data-act="sync-now">立即同步</button>
           <button class="btn line" style="height:38px;flex:1" data-act="sync-pull">从云端拉取</button>
         </div>
         <div class="sync-tip">TXT 书和进度存在你自己的 Cloudflare KV。换设备时打开愉阅 → 阅读偏好 → 云同步，填同一个同步码，点「从云端拉取」即可接着读。</div>
+        `}
       </div>` : `
       <div class="sync-off">
-        <input class="field" id="sync-code-in" placeholder="已有同步码就填在这里，留空自动新建" autocomplete="off" spellcheck="false">
+        <input class="field" id="sync-code-in" placeholder="填同步码，或自定一个，留空自动生成" autocomplete="off" spellcheck="false">
         <button class="btn primary" style="height:38px;flex:none;padding:0 16px" data-act="sync-connect">开启</button>
-      </div>`}
+      </div>
+      <div class="sync-tip">同步码可以自己起，4 位以上，比如 yuyue2026；另一台设备填一样的码就能同步。</div>`}
     </div>` : ''}
     <div class="card" style="padding:14px;margin-top:14px">
       <div style="font-size:12.5px;font-weight:800;margin-bottom:8px">阅读器预览</div>
@@ -4578,13 +4596,31 @@ const ACTIONS = {
   },
   'sync-connect'(){
     const inp = document.querySelector('#sync-code-in');
-    const typed = (inp && inp.value || '').trim().toUpperCase();
-    if(typed && !/^[A-Z0-9_-]{8,64}$/.test(typed)){ toast('同步码格式不对，应为 8 位以上字母数字'); return; }
+    const typed = (inp && inp.value || '').trim();
+    if(typed && !SYNC_CODE_RE.test(typed)){ toast('同步码 4 位以上，只能用字母、数字、下划线、短横线'); return; }
     S.sync = S.sync || {};
     S.sync.code = typed || S.sync.code || newSyncCode();
-    S.sync.on = true; S.sync.lastErr = '';
+    S.sync.on = true; S.sync.lastErr = ''; S.sync.edit = false;
     save(); render();
-    toast(typed ? '已连接，开始拉取云端数据' : '已生成新同步码，正在上传本机书籍');
+    toast(typed ? '已连接，开始和云端对齐' : '已生成同步码 ' + S.sync.code + '，正在上传本机书籍');
+    runSync();
+  },
+  'sync-code-edit'(){
+    S.sync.edit = true; render();
+    const inp = document.querySelector('#sync-code-edit');
+    if(inp){ inp.focus(); inp.select(); }
+  },
+  'sync-code-cancel'(){ S.sync.edit = false; render(); },
+  'sync-code-save'(){
+    const inp = document.querySelector('#sync-code-edit');
+    const v = (inp && inp.value || '').trim();
+    if(!SYNC_CODE_RE.test(v)){ toast('同步码 4 位以上，只能用字母、数字、下划线、短横线'); return; }
+    if(v === S.sync.code){ S.sync.edit = false; render(); return; }
+    S.sync.code = v;
+    S.sync.edit = false; S.sync.lastErr = '';
+    (S.localBooks||[]).forEach(b => { b.syncedAt = 0; });
+    save(); render();
+    toast('已换成「' + v + '」，正在把本机书传过去');
     runSync();
   },
   'copy-sync-code'(){
@@ -4595,12 +4631,12 @@ const ACTIONS = {
       .catch(() => toast('同步码：' + code));
   },
   'reset-sync-code'(){
-    if(!confirm('换新同步码后，其他设备要用新码才能同步，云端旧数据不会自动删除。继续？')) return;
+    if(!confirm('换成新的随机码后，其他设备要用新码才能同步，旧码里的数据不会自动删除。继续？')) return;
     S.sync.code = newSyncCode();
     S.sync.lastErr = '';
     (S.localBooks||[]).forEach(b => { b.syncedAt = 0; });
     save(); render();
-    toast('已换新码，正在把本机书传到新空间');
+    toast('已换新码 ' + S.sync.code + '，正在把本机书传到新空间');
     runSync();
   },
   'sync-now'(){ runSync(); },
