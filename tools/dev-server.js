@@ -109,6 +109,15 @@ async function sync(req, res, url) {
     return j({ error: 'method' }, 405);
   }
 
+  if (sub === 'space') {
+    if (req.method !== 'DELETE') return j({ error: 'method' }, 405);
+    const pre = `u:${code}:`;
+    let deleted = 0;
+    for (const k of Object.keys(db)) if (k.startsWith(pre)) { delete db[k]; deleted++; }
+    syncSave(db);
+    return j({ ok: true, deleted });
+  }
+
   if (sub === 'book') {
     const id = url.searchParams.get('id') || '';
     if (!/^[A-Za-z0-9_-]{3,80}$/.test(id)) return j({ error: 'bad-id' }, 400);

@@ -102,6 +102,19 @@ async function handleSync(req, url, env) {
       return jsonOut({ error: 'method' }, 405);
     }
 
+    if (sub === 'space') {
+      // 改码时把旧码整段数据删掉，避免同一批书在两个码下各存一份
+      if (req.method !== 'DELETE') return jsonOut({ error: 'method' }, 405);
+      let cursor;
+      let deleted = 0;
+      do {
+        const page = await kv.list({ prefix: key(''), cursor });
+        for (const k of page.keys) { await kv.delete(k.name); deleted++; }
+        cursor = page.list_complete ? null : page.cursor;
+      } while (cursor);
+      return jsonOut({ ok: true, deleted });
+    }
+
     if (sub === 'book') {
       const id = url.searchParams.get('id') || '';
       if (!/^[A-Za-z0-9_-]{3,80}$/.test(id)) return jsonOut({ error: 'bad-id', message: '书籍 id 不合法' }, 400);

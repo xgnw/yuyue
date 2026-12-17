@@ -380,6 +380,8 @@ body.dark #dl-barwrap{background:#2A2F40}
 .sync-card .sync-code .k{color:var(--sub)}
 .sync-card .sync-code code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;letter-spacing:.5px;background:#F3F5FB;border-radius:8px;padding:5px 9px;color:#1F2740;word-break:break-all}
 .sync-card .sync-warn{margin-top:8px;font-size:11px;line-height:1.6;color:#9A6B00;background:#FFF7E3;border-radius:8px;padding:6px 8px}
+.sync-card .sync-use{margin-top:9px;font-size:11px;color:var(--sub)}
+.sync-card .sync-use .dim{color:var(--muted)}
 .sync-card .mini{font-size:11px;color:var(--brand);background:none;border:1px solid var(--brand);border-radius:8px;padding:4px 9px;cursor:pointer}
 .sync-card .sync-cta{display:flex;gap:8px;margin-top:12px}
 .sync-card .sync-tip{font-size:11px;color:var(--muted);line-height:1.65;margin-top:10px}
@@ -905,7 +907,7 @@ function defaultState(){
     articles:[],                   // 粘贴链接净化后的网页文章（只留最近 8 篇，正文在本机）
     sourceOn:{},                   // {sourceId:bool} 书源开关（服务端也有，这里做即时反馈）
     rmMeta:{},                     // 远程书的轻量元信息（刷新后据此重新拉目录）
-    sync:{ on:false, code:'', lastAt:0, lastErr:'', edit:false },  // 云同步（Cloudflare KV）
+    sync:{ on:false, code:'', lastAt:0, lastErr:'', edit:false, books:0, bytes:0, pendingWipe:'' },  // 云同步（Cloudflare KV）
   };
 }
 let S = (() => {
@@ -2101,8 +2103,8 @@ function syncStatusText(){
   return '上次同步 ' + `${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ` +
     `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
 }
-async function syncApi(path, init){
-  const headers = Object.assign({ 'x-sync-code': (S.sync && S.sync.code) || '' }, (init && init.headers) || {});
+async function syncApi(path, init, code){
+  const headers = Object.assign({ 'x-sync-code': code || (S.sync && S.sync.code) || '' }, (init && init.headers) || {});
   if(init && init.body) headers['content-type'] = 'application/json';
   const r = await fetch('/api/sync' + path, Object.assign({}, init, { headers }));
   const txt = await r.text();
@@ -2131,9 +2133,18 @@ function syncStateData(){
     device:(navigator.platform || '') + ' · ' + new Date().getFullYear()
   };
 }
-async function pushSyncState(){
-  const payload = { updatedAt: Date.now(), data: syncStateData() };
-  const r = await syncApi('/state', { method:'PUT', body:JSON.stringify(payload) });
+/* 内容指纹：正文没变就不再写一次 KV（免费版每天只有 1000 次写） */
+function bookSig(b){
+  const chs = b.chapters || [];
+  return chs.length + ':' + chs.reduce((n,c) => n + (c.chars || (c.content||'').length), 0) + ':' + ((chs[0] && chs[0].title) || '');
+}
+let syncStateHash = '';
+async function pushSyncState(force){
+  const data = syncStateData();
+  const str = JSON.stringify(data);
+  if(!force && str === syncStateHash) return { skipped:true };
+  const r = await syncApi('/state', { method:'PUT', body:JSON.stringify({ updatedAt:Date.now(), data }) });
+  syncStateHash = str;
   return r;
 }
 async function pushLocalBook(b){
@@ -2147,13 +2158,27 @@ async function pushLocalBook(b){
   };
   await syncApi('/book?id=' + encodeURIComponent(b.id), { method:'PUT', body:JSON.stringify(payload) });
   b.syncedAt = Date.now();
+  b.syncSig = bookSig(b);
   persistQuiet();
   return chapters.length;
+}
+/* 上传结果统计：并入 S.sync 用于显示云端占用 */
+function rememberUsage(books){
+  const list = Object.values(books || {});
+  const chars = list.reduce((n,b) => n + Number(b.chars || 0), 0);
+  S.sync.books = list.length;
+  S.sync.bytes = Math.round(chars * 3.1 + list.length * 2000);
+}
+function fmtSize(bytes){
+  const n = Number(bytes || 0);
+  if(n < 1024 * 1024) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
 }
 async function pullSync(){
   const meta = await syncApi('/meta');
   let added = 0;
   const remoteBooks = (meta && meta.books) || {};
+  rememberUsage(remoteBooks);
   for(const id of Object.keys(remoteBooks)){
     if((S.localBooks||[]).some(b => b.id === id)) continue;
     let full = null;
@@ -2168,6 +2193,7 @@ async function pullSync(){
       archive:true, hydrated:true, updatedAt:full.updatedAt || Date.now(),
       syncedAt:Date.now(), addedAt:full.updatedAt || Date.now()
     };
+    b.syncSig = bookSig(b);
     try{ await archiveLocalBook(b); }catch(e){ b.archive = false; }
     S.localBooks = S.localBooks || [];
     S.localBooks.push(b);
@@ -2192,7 +2218,16 @@ async function pullSync(){
     S.rmMeta = Object.assign({}, d.rmMeta || {}, S.rmMeta || {});
   }
   persistQuiet();
-  return { added, books:(meta && meta.books) || {} };
+  return { added, books:remoteBooks };
+}
+/* 换码后清空旧码空间：书只在一个码下存一份，1GB 不会被两次占用 */
+async function wipeOldSpace(){
+  const old = S.sync && S.sync.pendingWipe;
+  if(!old) return 0;
+  if(old === S.sync.code){ S.sync.pendingWipe = ''; persistQuiet(); return 0; }
+  const r = await syncApi('/space', { method:'DELETE' }, old);
+  S.sync.pendingWipe = ''; persistQuiet();
+  return (r && r.deleted) || 0;
 }
 let syncBusy = false, syncTimer = null;
 function scheduleSyncPush(){
@@ -2200,15 +2235,18 @@ function scheduleSyncPush(){
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => { autoSyncPush(); }, 15000);   // KV 免费版每天 1000 次写，别翻一页就写一次
 }
+async function pushDirtyBooks(){
+  for(const b of (S.localBooks || [])){
+    const sig = bookSig(b);
+    if(!b.syncedAt || b.syncSig !== sig) await pushLocalBook(b);
+  }
+}
 async function autoSyncPush(){
   if(syncBusy || !syncReady()) return;
   syncBusy = true;
   try{
     await pushSyncState();
-    for(const b of (S.localBooks || [])){
-      const stamp = b.updatedAt || b.addedAt || 0;
-      if(!b.syncedAt || b.syncedAt < stamp) await pushLocalBook(b);
-    }
+    await pushDirtyBooks();
     S.sync.lastAt = Date.now(); S.sync.lastErr = '';
     persistQuiet();
   }catch(e){
@@ -2224,15 +2262,20 @@ async function runSync(opts){
   if(!quiet) toast('正在同步…');
   try{
     const pulled = await pullSync();
-    await pushSyncState();
-    for(const b of (S.localBooks || [])){
-      const stamp = b.updatedAt || b.addedAt || 0;
-      if(!b.syncedAt || b.syncedAt < stamp) await pushLocalBook(b);
-    }
+    await pushSyncState(true);
+    await pushDirtyBooks();
+    const fresh = await syncApi('/meta').catch(() => null);
+    if(fresh) rememberUsage(fresh.books || {});
+    const wiped = await wipeOldSpace().catch(() => 0);
     S.sync.lastAt = Date.now(); S.sync.lastErr = '';
     persistQuiet();
     if(S.view === 'settings') render();
-    if(!quiet) toast(pulled.added ? `同步完成，云端新增 ${pulled.added} 本` : '同步完成，已是最新');
+    if(!quiet){
+      const bits = [];
+      if(pulled.added) bits.push(`云端新增 ${pulled.added} 本`);
+      if(wiped) bits.push(`清掉旧码 ${wiped} 条`);
+      toast(bits.length ? '同步完成，' + bits.join('，') : '同步完成，已是最新');
+    }
     return pulled;
   }catch(e){
     S.sync.lastErr = e.message || String(e);
@@ -3957,6 +4000,7 @@ routes.settings = () => `
           <button class="mini" data-act="reset-sync-code">换新</button>
         </div>
         ${syncCodeWeak(S.sync.code) ? `<div class="sync-warn">这个码比较短，好记但也容易被别人试出来；介意就点「改」换个长一点的</div>` : ''}
+        <div class="sync-use">云端 ${S.sync.books || 0} 本 · 约 ${fmtSize(S.sync.bytes)}<span class="dim">（免费额度 1 GB，同一本书只存一份）</span></div>
         <div class="sync-cta">
           <button class="btn primary" style="height:38px;flex:1" data-act="sync-now">立即同步</button>
           <button class="btn line" style="height:38px;flex:1" data-act="sync-pull">从云端拉取</button>
@@ -4616,9 +4660,12 @@ const ACTIONS = {
     const v = (inp && inp.value || '').trim();
     if(!SYNC_CODE_RE.test(v)){ toast('同步码 4 位以上，只能用字母、数字、下划线、短横线'); return; }
     if(v === S.sync.code){ S.sync.edit = false; render(); return; }
+    const old = S.sync.code;
+    if(!confirm(`换成「${v}」后，本机的书会传到新码下；为避免云端存两份，旧码「${old}」里的数据会在上传成功后删除（其他还在用旧码的设备会读不到）。继续？`)) return;
     S.sync.code = v;
+    S.sync.pendingWipe = old || '';
     S.sync.edit = false; S.sync.lastErr = '';
-    (S.localBooks||[]).forEach(b => { b.syncedAt = 0; });
+    (S.localBooks||[]).forEach(b => { b.syncedAt = 0; b.syncSig = ''; });
     save(); render();
     toast('已换成「' + v + '」，正在把本机书传过去');
     runSync();
@@ -4631,10 +4678,12 @@ const ACTIONS = {
       .catch(() => toast('同步码：' + code));
   },
   'reset-sync-code'(){
-    if(!confirm('换成新的随机码后，其他设备要用新码才能同步，旧码里的数据不会自动删除。继续？')) return;
+    const old = S.sync.code;
+    if(!confirm(`换成新的随机码后，本机的书会传到新码下，旧码「${old}」的数据会在上传成功后删除（其他用旧码的设备会读不到）。继续？`)) return;
     S.sync.code = newSyncCode();
+    S.sync.pendingWipe = old || '';
     S.sync.lastErr = '';
-    (S.localBooks||[]).forEach(b => { b.syncedAt = 0; });
+    (S.localBooks||[]).forEach(b => { b.syncedAt = 0; b.syncSig = ''; });
     save(); render();
     toast('已换新码 ' + S.sync.code + '，正在把本机书传到新空间');
     runSync();
