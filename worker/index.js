@@ -105,14 +105,26 @@ async function handleSync(req, url, env) {
     if (sub === 'space') {
       // 改码时把旧码整段数据删掉，避免同一批书在两个码下各存一份
       if (req.method !== 'DELETE') return jsonOut({ error: 'method' }, 405);
-      let cursor;
       let deleted = 0;
+      // 1) 先按客户端报上来的书 id 精确删（KV 的 list 有缓存，刚写的键扫不到）
+      const ids = String(url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 500);
+      for (const id of ids) {
+        if (!/^[A-Za-z0-9_-]{3,80}$/.test(id)) continue;
+        await kv.delete(key('book:' + id));
+        deleted++;
+      }
+      await kv.delete(key('index')); deleted++;
+      await kv.delete(key('state')); deleted++;
+      // 2) 再按前缀兜底扫一遍，捡别处设备留下的书
+      let cursor;
       do {
         const page = await kv.list({ prefix: key(''), cursor });
         for (const k of page.keys) { await kv.delete(k.name); deleted++; }
         cursor = page.list_complete ? null : page.cursor;
       } while (cursor);
-      return jsonOut({ ok: true, deleted });
+      // 3) 报剩余条数，客户端据此决定要不要下次再清一遍
+      const rest = await kv.list({ prefix: key('') });
+      return jsonOut({ ok: true, deleted, left: rest.keys.length });
     }
 
     if (sub === 'book') {

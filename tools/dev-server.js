@@ -113,9 +113,16 @@ async function sync(req, res, url) {
     if (req.method !== 'DELETE') return j({ error: 'method' }, 405);
     const pre = `u:${code}:`;
     let deleted = 0;
+    const ids = String(url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 500);
+    for (const bid of ids) {
+      if (!/^[A-Za-z0-9_-]{3,80}$/.test(bid)) continue;
+      if (db[pre + 'book:' + bid] !== undefined) { delete db[pre + 'book:' + bid]; deleted++; }
+    }
+    for (const k of [pre + 'index', pre + 'state']) if (db[k] !== undefined) { delete db[k]; deleted++; }
     for (const k of Object.keys(db)) if (k.startsWith(pre)) { delete db[k]; deleted++; }
     syncSave(db);
-    return j({ ok: true, deleted });
+    const left = Object.keys(db).filter(k => k.startsWith(pre)).length;
+    return j({ ok: true, deleted, left });
   }
 
   if (sub === 'book') {

@@ -2220,13 +2220,19 @@ async function pullSync(){
   persistQuiet();
   return { added, books:remoteBooks };
 }
-/* 换码后清空旧码空间：书只在一个码下存一份，1GB 不会被两次占用 */
+/* 换码后清空旧码空间：书只在一个码下存一份，1GB 不会被两次占用。
+   KV 的 list 有缓存，所以先按本机已知书 id 精确删，再靠 left 判断要不要下次补刀。 */
 async function wipeOldSpace(){
   const old = S.sync && S.sync.pendingWipe;
   if(!old) return 0;
-  if(old === S.sync.code){ S.sync.pendingWipe = ''; persistQuiet(); return 0; }
-  const r = await syncApi('/space', { method:'DELETE' }, old);
-  S.sync.pendingWipe = ''; persistQuiet();
+  if(old === S.sync.code || S.sync.wipeTries >= 3){
+    S.sync.pendingWipe = ''; S.sync.wipeTries = 0; persistQuiet(); return 0;
+  }
+  const ids = (S.localBooks || []).map(b => b.id).join(',');
+  const r = await syncApi('/space?ids=' + encodeURIComponent(ids), { method:'DELETE' }, old);
+  S.sync.wipeTries = (S.sync.wipeTries || 0) + 1;
+  if(r && !r.left){ S.sync.pendingWipe = ''; S.sync.wipeTries = 0; }
+  persistQuiet();
   return (r && r.deleted) || 0;
 }
 let syncBusy = false, syncTimer = null;
