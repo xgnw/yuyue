@@ -914,8 +914,22 @@ function articleSnapshot(a){
       : { title:c.title, url:c.url, chars:c.chars||0, readMin:c.readMin||1 })
   });
 }
+/* 本地导入的 TXT 也走 IndexedDB：整本正文只留在内存 + IDB，
+   localStorage 里只保留目录标题和当前读的那一章，避免大文件撑爆 5MB。 */
+function localBookSnapshot(b){
+  if(!b || !b.archive) return b;
+  const cur = (S.reader && S.reader.bookId === b.id) ? (S.reader.ch || 0) : -1;
+  return Object.assign({}, b, { hydrated:undefined, hydrating:undefined, chapters:(b.chapters||[]).map((c,i)=>
+    i === cur
+      ? { title:c.title, content:c.content||'', chars:c.chars||0 }
+      : { title:c.title, chars:c.chars||0 }
+  )});
+}
 function stateSnapshot(){
-  return Object.assign({}, S, { articles:(S.articles||[]).map(articleSnapshot) });
+  return Object.assign({}, S, {
+    articles:(S.articles||[]).map(articleSnapshot),
+    localBooks:(S.localBooks||[]).map(localBookSnapshot)
+  });
 }
 function save(){ Store.set(stateSnapshot()); }
 
@@ -1928,6 +1942,114 @@ async function hydrateArticleArchive(){
       : { mode:'next', nextUrl:a.nextUrl || '' }, { via:a.via }).catch(() => {});
   });
   if(changed && S.view === 'reader') render();
+}
+
+/* ==========================================================================
+   本地 TXT：编码识别 / 分章 / IndexedDB 归档
+   ---------------------------------------------------------------------------
+   · 解码：先按 UTF-8 严格解码，失败退回 GB18030（兼容 GBK / GB2312），另认 BOM
+   · 分章：以「第X章/回/节/卷/篇」「序章/楔子/番外」「Chapter N」开头的整行当标题
+   · 存储：正文全部写进 IndexedDB，localStorage 只留目录 + 当前在读的一章
+   ========================================================================== */
+function decodeTxtBuffer(buf){
+  const u8 = new Uint8Array(buf);
+  const cut = n => new TextDecoder(n === 2 ? 'utf-16be' : 'utf-16le').decode(buf.slice(2));
+  if(u8[0] === 0xEF && u8[1] === 0xBB && u8[2] === 0xBF) return { text:new TextDecoder('utf-8').decode(buf.slice(3)), enc:'UTF-8' };
+  if(u8[0] === 0xFF && u8[1] === 0xFE) return { text:cut(1), enc:'UTF-16' };
+  if(u8[0] === 0xFE && u8[1] === 0xFF) return { text:cut(2), enc:'UTF-16' };
+  try{ return { text:new TextDecoder('utf-8', {fatal:true}).decode(buf), enc:'UTF-8' }; }catch(e){}
+  for(const enc of ['gb18030','gbk','big5']){
+    try{
+      const t = new TextDecoder(enc).decode(buf);
+      if(t && !t.includes('\uFFFD')) return { text:t, enc:enc.toUpperCase() };
+    }catch(e){}
+  }
+  return { text:new TextDecoder('utf-8').decode(buf), enc:'UTF-8' };
+}
+function txtHeadLine(s){
+  const t = String(s||'').trim();
+  if(!t || t.length > 42) return false;
+  if(/^(?:正文\s*)?第\s*[0-9０-９零〇一二三四五六七八九十百千万两]{1,10}\s*[章节回卷篇]/.test(t)) return true;
+  if(/^(?:序章|楔子|引子|序幕|终章|大结局|尾声|后记|番外)/.test(t)) return true;
+  return /^chapter\s*[0-9]+/i.test(t) || /^第\s*[0-9]{1,4}\s*[章节]/.test(t);
+}
+function normalizeTxtBody(s){
+  let t = String(s||'').replace(/\r\n?/g,'\n')
+    .replace(/[\t\u3000]/g,' ')
+    .replace(/[ ]+\n/g,'\n')
+    .replace(/\n{3,}/g,'\n\n')
+    .trim();
+  const dbl = (t.match(/\n\n/g)||[]).length;
+  const sgl = (t.match(/\n/g)||[]).length;
+  // 段落之间只有一个换行（很常见）时，按单换行拆段
+  if(sgl > 0 && dbl < sgl * 0.4) t = t.replace(/\n/g,'\n\n');
+  return t;
+}
+function splitTxtChapters(text){
+  const lines = String(text||'').replace(/\r\n?/g,'\n').split('\n');
+  const out = []; let title = '', buf = [];
+  const flush = () => {
+    if(!title) return;
+    const body = normalizeTxtBody(buf.join('\n'));
+    if(body.length > 20) out.push({ title:title.slice(0,40), content:body, chars:body.replace(/\s/g,'').length });
+    buf = [];
+  };
+  for(const ln of lines){
+    if(txtHeadLine(ln)){ flush(); title = ln.trim(); }
+    else if(title) buf.push(ln);
+  }
+  flush();
+  return out;
+}
+function splitTxtBySize(text, size){
+  const t = String(text||'').trim();
+  const out = [];
+  for(let i=0;i<t.length;i+=size){
+    const body = normalizeTxtBody(t.slice(i, i+size));
+    if(body) out.push({ title:`第 ${out.length+1} 部分`, content:body, chars:body.replace(/\s/g,'').length });
+  }
+  return out;
+}
+async function archiveLocalBook(b){
+  const chs = b.chapters || [];
+  for(let i=0;i<chs.length;i++){
+    const c = chs[i] || {};
+    await ADB.put(b.id, i, { title:c.title || ('第 '+(i+1)+' 章'), content:c.content || '', chars:c.chars || 0 });
+  }
+  b.archive = true; b.hydrated = true;
+}
+async function hydrateLocalBook(b){
+  if(!b || !b.archive || b.hydrated) return b;
+  if(b.hydrating) return b.hydrating;
+  b.hydrating = (async () => {
+    const rows = await ADB.all(b.id);
+    if(!rows.length) throw new Error('本地书正文缺失');
+    rows.forEach((r, i) => {
+      if(!r) return;
+      const c = b.chapters[i] || (b.chapters[i] = { title:r.title || ('第 '+(i+1)+' 章') });
+      if(r.title && !c.title) c.title = r.title;
+      if(r.content) c.content = r.content;
+      c.chars = c.chars || r.chars || 0;
+    });
+    b.hydrated = true;
+  })().catch(e => { b.hydrating = null; b.hydrateFailed = true; throw e; });
+  return b.hydrating;
+}
+async function hydrateLocalArchive(){
+  for(const b of (S.localBooks||[])){
+    if(!b.archive || b.hydrated) continue;
+    try{ await hydrateLocalBook(b); }catch(e){}
+  }
+}
+/* 老数据：以前整本塞在 localStorage，搬到 IDB 把配额让出来 */
+async function migrateLocalBooks(){
+  let moved = 0;
+  for(const b of (S.localBooks||[])){
+    if(b.archive) continue;
+    if(!(b.chapters||[]).some(c => c && c.content)) continue;
+    try{ await archiveLocalBook(b); moved++; }catch(e){}
+  }
+  if(moved) save();
 }
 function tidyArticleTitle(t, site){
   let s = String(t||'').replace(/\s+/g,' ').trim();
@@ -2949,6 +3071,14 @@ function ttsSpeakFrom(i){
 function openReader(bookId, ch){
   const b = book(bookId);
   if(!b) return;
+  // 本地 TXT 的正文在 IndexedDB 里，进阅读器前先把它取回内存
+  if(b.archive && !b.hydrated){
+    if(b.hydrateFailed){ toast('这本书的正文读不出来，请重新导入一次'); return; }
+    toast('正在载入本地书籍…');
+    hydrateLocalBook(b).then(() => openReader(bookId, ch))
+      .catch(() => toast('这本书的正文读不出来，请重新导入一次'));
+    return;
+  }
   const fromCatalog = ch != null;
   const i = fromCatalog ? ch : ((S.progress[bookId]||{}).ch || 0);
   S.bookId = bookId;
@@ -3800,6 +3930,8 @@ function openBook(id){
   pushHistory(id);
   save(); render();
   const sc = $('#screen .scroll'); if(sc) sc.scrollTop = 0;
+  const b = book(id);
+  if(b && b.archive && !b.hydrated) hydrateLocalBook(b).catch(() => {});
 }
 function doSearch(q){
   const kw = (q ?? $('#q')?.value ?? '').trim();
@@ -3813,7 +3945,7 @@ function doSearch(q){
   else if(!LIVE.checking) toast('本地书源服务未启动，只搜本机书库');
 }
 
-/* 导入本地 TXT：按「第 x 章 / 回 / 节」切分 */
+/* 导入本地 TXT：自动识别编码、按「第 x 章 / 回 / 节」分章，正文存 IndexedDB */
 function pickTxt(){
   const input = document.createElement('input');
   input.type = 'file'; input.accept = '.txt,text/plain';
@@ -3821,48 +3953,41 @@ function pickTxt(){
   document.body.appendChild(input);
   input.addEventListener('change', () => {
     const f = input.files && input.files[0];
-    if(!f) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try{
-        const text = String(reader.result||'').replace(/\r\n?/g,'\n');
-        if(text.length < 200){ toast('文件内容太短，无法识别章节'); return; }
-        let chapters = [];
-        const re = /第[零〇一二三四五六七八九十百千万0-9]{1,8}[章回节]/g;
-        const marks = [...text.matchAll(re)].map(m=>m.index).filter((v,i,a)=>v>0 && v!==a[i-1]);
-        if(marks.length >= 2){
-          marks.forEach((start,i)=>{
-            const end = i+1<marks.length ? marks[i+1] : text.length;
-            const block = text.slice(start, end);
-            const title = block.split('\n')[0].trim().slice(0,30);
-            const body = block.slice(title.length).trim();
-            if(body.length > 80) chapters.push({title, content: body});
-          });
-        }
-        if(!chapters.length){
-          // 没有章节标记：按 4000 字切分
-          const size = 4000;
-          for(let i=0;i<text.length;i+=size){
-            chapters.push({title:`第 ${i/size+1} 部分`, content:text.slice(i,i+size)});
-          }
-        }
-        const id = 'local_' + Date.now();
-        const title = f.name.replace(/\.txt$/i,'').slice(0,24) || '本地书籍';
-        S.localBooks = S.localBooks || [];
-        S.localBooks.push({
-          id, title, author:'本地导入', cat:'本地', tags:['TXT','本地'],
-          cover:['#3E4A6E','#7C8FC4'], hot:0,
-          intro:`从本地导入的 TXT 文件，共 ${chapters.length} 章，约 ${Math.round(text.length/1000)}k 字。`,
-          chapters
-        });
-        if(!inShelf(id)) S.shelf.unshift({id, group:'默认分组', addedAt:Date.now()});
-        save(); render();
-        toast(`导入成功：${title} · ${chapters.length} 章`);
-      }catch(e){ toast('解析失败，请确认是 UTF-8 编码的 TXT'); }
-    };
-    reader.readAsText(f, 'utf-8');
+    if(f) importTxtFile(f);
   });
   input.click();
+}
+async function importTxtFile(f){
+  if(!f) return null;
+  const buf = await f.arrayBuffer();
+  toast(`正在解析 ${f.name} …`);
+  const { text:decoded, enc } = decodeTxtBuffer(buf);
+  const text = decoded.replace(/\r\n?/g,'\n');
+  const total = text.replace(/\s/g,'').length;
+  if(total < 200){ toast('文件内容太短，无法识别章节'); return null; }
+  let chapters = splitTxtChapters(text);
+  if(!chapters.length) chapters = splitTxtBySize(text, 4000);
+  if(!chapters.length){ toast('这个文件里没有读到正文'); return null; }
+  const id = 'local_' + Date.now();
+  const title = f.name.replace(/\.txt$/i,'').slice(0,24) || '本地书籍';
+  const b = {
+    id, title, author:'本地导入', cat:'本地', tags:['TXT','本地'],
+    cover:['#3E4A6E','#7C8FC4'], hot:0,
+    intro:`从本地导入的 TXT（${enc} 编码），共 ${chapters.length} 章，约 ${total >= 10000 ? (total/10000).toFixed(1)+' 万字' : total+' 字'}。`,
+    chapters, archive:true, hydrated:true, addedAt:Date.now()
+  };
+  try{
+    await archiveLocalBook(b);
+  }catch(e){
+    b.archive = false;
+    toast('浏览器本地存储写入失败，这本书可能无法长期保存');
+  }
+  S.localBooks = S.localBooks || [];
+  S.localBooks.push(b);
+  if(!inShelf(id)) S.shelf.unshift({id, group:'默认分组', addedAt:Date.now()});
+  save(); render();
+  toast(`导入成功：${title} · ${chapters.length} 章 · ${enc}`);
+  return { id, title, enc, chapters:chapters.length, total };
 }
 
 /* ==========================================================================
@@ -4454,6 +4579,7 @@ window.addEventListener('beforeunload', ()=>{ save(); });
   if(!TABS.includes(S.tab)) S.tab = S.view;
   render();
   hydrateArticleArchive().catch(() => {});
+  migrateLocalBooks().then(() => hydrateLocalArchive()).catch(() => {});
   // 首次访问提示
   if(!Store.get()){
     setTimeout(()=>toast('欢迎使用愉阅 · 演示书库已就绪'), 600);
