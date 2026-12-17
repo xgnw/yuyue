@@ -10,3 +10,11 @@ binding = "ASSETS"
 # 本地调试（可选）：wrangler dev 默认 8787
 [dev]
 port = 8787
+
+# 云同步（可选）：本地 TXT 与阅读进度存在 KV 里
+# 1) npx wrangler kv namespace create YUYUE_SYNC
+# 2) 把输出的 id 填到下面，去掉注释
+# 3) npx wrangler deploy
+# [[kv_namespaces]]
+# binding = "YUYUE_SYNC"
+# id = "在这里填 namespace id"

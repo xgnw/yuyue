@@ -14,3 +14,6 @@ api/data/sources-full.json
 _analysis/
 /shot/
 *.log
+
+# 本地同步调试数据
+data/sync-dev.json
